@@ -1,0 +1,113 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─── Helper Functions ───────────────────────────────────────────────
+
+    // Check if the request comes from an authenticated user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user is the admin
+    // Admin is identified by the adminId field in group_settings/main
+    function isAdmin() {
+      return isAuthenticated()
+        && get(/databases/$(database)/documents/group_settings/main).data.adminId == request.auth.uid;
+    }
+
+    // Check if the authenticated user owns this document
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // ─── users/{userId} ─────────────────────────────────────────────────
+    // Read: any authenticated user (full transparency)
+    // Create: authenticated user can create their own doc only
+    // Update: owner can update name/fcmToken; only admin can change role
+    // Delete: admin only
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isAuthenticated()
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasAll(['name', 'email', 'role', 'createdAt'])
+        && request.resource.data.role == 'member';  // new users are always members
+
+      allow update: if isAuthenticated()
+        && (
+          // Owner can update their own non-role fields (name, fcmToken, etc.)
+          (isOwner(userId)
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'email'])))
+          // Admin can update any field including role
+          || isAdmin()
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // ─── group_settings/main ────────────────────────────────────────────
+    // Read: any authenticated user
+    // Create/Update: admin only
+    // Delete: denied (protect group config)
+    match /group_settings/main {
+      allow read: if isAuthenticated();
+      allow create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // ─── contributions/{contributionId} ─────────────────────────────────
+    // Read: any authenticated user (full transparency)
+    // Create: admin only (contribution records are created by the system/admin)
+    // Update:
+    //   - Member can update ONLY their own contribution: unpaid → claimed
+    //   - Admin can update any contribution: claimed → verified, or corrections
+    // Delete: admin only
+    match /contributions/{contributionId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isAdmin();
+
+      allow update: if isAuthenticated()
+        && (
+          // Member self-claiming: must be their own contribution,
+          // can only change status from 'unpaid' to 'claimed',
+          // and can only set claimedAt — nothing else
+          (resource.data.memberId == request.auth.uid
+            && resource.data.status == 'unpaid'
+            && request.resource.data.status == 'claimed'
+            && request.resource.data.memberId == resource.data.memberId
+            && request.resource.data.amount == resource.data.amount
+            && request.resource.data.cycleDate == resource.data.cycleDate
+            && request.resource.data.diff(resource.data).affectedKeys()
+                .hasOnly(['status', 'claimedAt']))
+          // Admin can make any update (verify, reject, corrections)
+          || isAdmin()
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // ─── expenses/{expenseId} ───────────────────────────────────────────
+    // Read: any authenticated user
+    // Create: admin only
+    // Update: admin only
+    // Delete: denied for safety (expenses are permanent records)
+    match /expenses/{expenseId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // ─── audit_log/{logId} ──────────────────────────────────────────────
+    // Read: any authenticated user
+    // Create: admin only (append-only log)
+    // Update/Delete: denied (audit logs are immutable)
+    match /audit_log/{logId} {
+      allow read: if isAuthenticated();
+      allow create: if isAdmin();
+      allow update, delete: if false;
+    }
+  }
+}
