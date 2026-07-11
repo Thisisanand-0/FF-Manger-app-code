@@ -12,8 +12,10 @@ service cloud.firestore {
 
     // Check if the authenticated user is the admin
     // Admin is identified by the adminId field in group_settings/main
+    // Must check exists() first — get() on a non-existent doc causes a rules error
     function isAdmin() {
       return isAuthenticated()
+        && exists(/databases/$(database)/documents/group_settings/main)
         && get(/databases/$(database)/documents/group_settings/main).data.adminId == request.auth.uid;
     }
 
@@ -49,40 +51,50 @@ service cloud.firestore {
 
     // ─── group_settings/main ────────────────────────────────────────────
     // Read: any authenticated user
-    // Create/Update: admin only
+    // Create: any authenticated user (for initial bootstrap when no admin exists yet)
+    //         The adminId field in the created doc determines who becomes admin.
+    // Update: admin only
     // Delete: denied (protect group config)
     match /group_settings/main {
       allow read: if isAuthenticated();
-      allow create, update: if isAdmin();
+      allow create: if isAuthenticated()
+        && request.resource.data.adminId == request.auth.uid;
+      allow update: if isAdmin();
       allow delete: if false;
     }
 
     // ─── contributions/{contributionId} ─────────────────────────────────
     // Read: any authenticated user (full transparency)
-    // Create: admin only (contribution records are created by the system/admin)
+    // Create:
+    //   - Admin can create any contribution record
+    //   - Member can create ONLY their own contribution with status = 'claimed'
+    //     (This happens when no cycle record exists yet and they self-report)
     // Update:
     //   - Member can update ONLY their own contribution: unpaid → claimed
-    //   - Admin can update any contribution: claimed → verified, or corrections
+    //   - Admin can update any contribution: claimed → verified / reject / corrections
     // Delete: admin only
     match /contributions/{contributionId} {
       allow read: if isAuthenticated();
 
-      allow create: if isAdmin();
+      allow create: if isAuthenticated()
+        && (
+          isAdmin()
+          || (
+            request.resource.data.memberId == request.auth.uid
+            && request.resource.data.status == 'claimed'
+          )
+        );
 
       allow update: if isAuthenticated()
         && (
-          // Member self-claiming: must be their own contribution,
-          // can only change status from 'unpaid' to 'claimed',
-          // and can only set claimedAt — nothing else
-          (resource.data.memberId == request.auth.uid
+          // Member self-claiming: must be their own doc, going from unpaid → claimed
+          (
+            resource.data.memberId == request.auth.uid
             && resource.data.status == 'unpaid'
             && request.resource.data.status == 'claimed'
             && request.resource.data.memberId == resource.data.memberId
-            && request.resource.data.amount == resource.data.amount
-            && request.resource.data.cycleDate == resource.data.cycleDate
-            && request.resource.data.diff(resource.data).affectedKeys()
-                .hasOnly(['status', 'claimedAt']))
-          // Admin can make any update (verify, reject, corrections)
+          )
+          // Admin can make any update (verify, reject, manual corrections)
           || isAdmin()
         );
 
